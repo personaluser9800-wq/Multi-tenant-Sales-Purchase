@@ -1,0 +1,864 @@
+@extends('layouts.app')
+
+@section('content')
+    @php
+        $itemCatalog = $itemsCatalog
+            ->map(fn ($item) => [
+                'id' => (string) $item->id,
+                'name' => (string) $item->name,
+                'qty' => (float) $item->qty,
+                'rate' => (float) $item->rate,
+                'cost_price' => (float) $item->cost_price,
+            ])
+            ->values()
+            ->all();
+
+        $initialItems = collect(old('items', []))
+            ->map(function ($item) {
+                $item = is_array($item) ? $item : [];
+                $lineType = $item['line_type'] ?? (filled($item['item_id'] ?? null) ? 'item' : 'general');
+
+                if (! in_array($lineType, ['item', 'general'], true)) {
+                    $lineType = 'general';
+                }
+
+                return [
+                    'line_type' => $lineType,
+                    'item_id' => filled($item['item_id'] ?? null) ? (string) $item['item_id'] : '',
+                    'description' => filled($item['description'] ?? null)
+                        ? trim((string) $item['description'])
+                        : trim((string) ($item['particular'] ?? '')),
+                    'qty' => (float) ($item['qty'] ?? 1),
+                    'rate' => (float) ($item['rate'] ?? $item['price'] ?? 0),
+                ];
+            })
+            ->filter(fn (array $item) => $item['item_id'] !== '' || $item['description'] !== '' || $item['qty'] > 0 || $item['rate'] > 0)
+            ->values()
+            ->all();
+
+        if ($initialItems === [] && isset($restaurantSourceOrders) && $restaurantSourceOrders->isNotEmpty()) {
+            $initialItems = $restaurantSourceOrders
+                ->map(fn ($order) => [
+                    'line_type' => 'item',
+                    'item_id' => (string) $order->item_id,
+                    'description' => '',
+                    'qty' => (float) $order->qty,
+                    'rate' => (float) $order->rate,
+                ])
+                ->values()
+                ->all();
+        }
+
+        $initialPayments = collect(old('payments', []))
+            ->map(fn ($payment) => [
+                'account_id' => (string) ($payment['account_id'] ?? ''),
+                'amount' => (float) ($payment['amount'] ?? 0),
+                'cheque_number' => (string) ($payment['cheque_number'] ?? ''),
+            ])
+            ->filter(fn (array $payment) => $payment['account_id'] !== '' || $payment['amount'] > 0 || $payment['cheque_number'] !== '')
+            ->values()
+            ->all();
+
+        $initialRestaurantOrderIds = collect(old('restaurant_order_ids', $restaurantSourceOrderIds ?? []))
+            ->map(fn ($orderId) => (string) $orderId)
+            ->filter()
+            ->values()
+            ->all();
+
+        $selectedRestaurantTableId = old('restaurant_table_id', $selectedRestaurantTable?->id);
+    @endphp
+
+    <div class="space-y-5" x-data="transactionEntryForm({
+        partyId: @js(old('party_id', '')),
+        items: @js($initialItems),
+        payments: @js($initialPayments),
+        sourceRestaurantOrderIds: @js($initialRestaurantOrderIds),
+        itemsCatalog: @js($itemCatalog),
+        defaultCashAccountId: @js($defaultCashAccountId),
+        lineTypeStorageKey: 'sales-entry-line-type',
+    })">
+        <div class="mobile-page-heading">
+            <h1 class="text-2xl font-semibold text-gray-900">Sales Entry</h1>
+            <p class="text-sm text-gray-500">Add item-wise or general lines. Item lines drive stock movement automatically.</p>
+        </div>
+
+        @if ($canUseRestaurant)
+            <div class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+                <div class="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+                    <div>
+                        <h2 class="text-sm font-semibold text-gray-900">Pull from Table</h2>
+                        <p class="text-sm text-gray-500">Load open restaurant orders into this sale. They are only processed after you save.</p>
+                    </div>
+                    <form method="GET" action="{{ route('sales.create') }}" class="grid gap-3 md:grid-cols-[minmax(0,260px)_auto] md:items-end">
+                        <div>
+                            <label for="restaurant_table_id" class="block text-xs font-semibold uppercase tracking-wide text-gray-500">Restaurant Table</label>
+                            <select id="restaurant_table_id" name="restaurant_table_id" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm">
+                                <option value="">Select table</option>
+                                @foreach ($restaurantTables as $restaurantTable)
+                                    <option value="{{ $restaurantTable->id }}" @selected((string) $selectedRestaurantTableId === (string) $restaurantTable->id)>{{ $restaurantTable->displayName() }}</option>
+                                @endforeach
+                            </select>
+                        </div>
+                        <div class="flex gap-2">
+                            <button type="submit" class="rounded-lg border border-indigo-200 px-4 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50">Pull</button>
+                            @if ($selectedRestaurantTable)
+                                <a href="{{ route('sales.create') }}" class="rounded-lg border border-gray-300 px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50">Clear</a>
+                            @endif
+                        </div>
+                    </form>
+                </div>
+
+                @if ($selectedRestaurantTable)
+                    <div class="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+                        Pulling open orders from <span class="font-semibold">{{ $selectedRestaurantTable->displayName() }}</span>.
+                    </div>
+                @endif
+            </div>
+        @endif
+
+        <form action="{{ route('sales.store') }}" method="POST" class="space-y-5" @submit="validateBeforeSubmit($event)">
+            @csrf
+            @include('partials.return-url-input', ['returnUrl' => request('return_url')])
+
+            @unless($hasAccounts || ! $canUsePayments)
+                @include('partials.account-required-notice')
+            @endunless
+
+            <div class="rounded-xl border border-gray-300 bg-white p-3 shadow-sm">
+                <div class="grid gap-3 md:grid-cols-12 py-2 md:items-end">
+                    <div class="md:col-span-3">
+                        @include('partials.bs-date-selector', ['name' => 'date_bs', 'label' => 'BS Date', 'value' => old('date_bs', $currentBsDate)])
+                    </div>
+                    <div class="md:col-span-8">
+                        <div class="quick-access-label-row">
+                            <label for="sale-party-select" class="text-sm font-semibold text-gray-700">Party</label>
+                            <button type="button" data-open-quick-party-entry data-party-select-id="sale-party-select" data-quick-party-hide-opening="true" class="quick-access-trigger text-xs font-semibold text-indigo-600 hover:text-indigo-700">+ Quick Add</button>
+                        </div>
+                        <select id="sale-party-select" name="party_id" x-model="partyId" x-ref="party" @keydown.enter.prevent="focus('itemType')" class="select2 mt-1 w-full rounded-lg border border-gray-300 px-3 py-1.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200" required>
+                            <option value="">Select party</option>
+                            @foreach ($parties as $party)
+                                <option value="{{ $party->id }}">{{ $party->name }}</option>
+                            @endforeach
+                        </select>
+                    </div>
+                </div>
+
+                <div class="sales-entry-grid grid grid-cols-12 gap-2">
+                    <div class="sales-entry-cell col-span-6 md:col-span-2">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Line Type</label>
+                        <select x-model="draftItem.line_type" x-ref="itemType" @change="onDraftLineTypeChanged()" class="sales-entry-control mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200">
+                            <option value="item">Item</option>
+                            <option value="general">General</option>
+                        </select>
+                    </div>
+
+                    <div class="sales-entry-cell col-span-12 md:col-span-3" x-show="draftItem.line_type === 'item'" x-cloak>
+                        <div class="quick-access-label-row">
+                            <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Item</label>
+                            <button type="button" data-open-quick-item-entry class="quick-access-trigger text-xs font-semibold text-indigo-600 hover:text-indigo-700">+ Quick Add</button>
+                        </div>
+                        <select id="sale-item-select" x-ref="itemSelect" class="select2 mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200">
+                            <option value="">Select item</option>
+                            @foreach ($itemCatalog as $catalogItem)
+                                <option value="{{ $catalogItem['id'] }}">{{ $catalogItem['name'] }}</option>
+                            @endforeach
+                        </select>
+                    </div>
+                    <div class="sales-entry-cell col-span-12 md:col-span-3" x-show="draftItem.line_type === 'general'" x-cloak>
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Description</label>
+                        <input x-model="draftItem.description" x-ref="itemDescription" @keydown.enter.prevent="focusAndSelect('itemQty')" enterkeyhint="next" type="text" class="sales-entry-control mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200" placeholder="Custom particular">
+                    </div>
+                    <div class="sales-entry-cell col-span-4 md:col-span-2">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Qty</label>
+                        <input x-model.number="draftItem.qty" x-ref="itemQty" @focus="selectInputValue($event)" @wheel.prevent @input="onDraftQtyChanged" @keydown.enter.prevent="focusAndSelect('itemRate')" enterkeyhint="next" type="number" step="0.0001" min="0.0001" class="sales-entry-control mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-right text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200">
+                    </div>
+                    <div class="sales-entry-cell col-span-4 md:col-span-2">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Rate</label>
+                        <input x-model.number="draftItem.rate" x-ref="itemRate" @focus="selectInputValue($event)" @wheel.prevent @input="updateDraftItemFromRate" @keydown.enter.prevent="focusAndSelect('itemTotal')" enterkeyhint="next" type="number" step="0.0001" min="0" class="sales-entry-control mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-right text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200">
+                    </div>
+                    <div class="sales-entry-cell col-span-4 md:col-span-2">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Total</label>
+                        <input x-model.number="draftItem.total" x-ref="itemTotal" @focus="selectInputValue($event)" @wheel.prevent @input="updateDraftItemFromTotal" @keydown.enter.prevent="commitItemFromTotal()" enterkeyhint="done" type="number" step="0.01" min="0" class="sales-entry-control mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-right text-sm font-mono text-gray-700 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200">
+                    </div>
+                    <div class="sales-entry-cell sales-entry-submit-cell col-span-12 md:col-span-1">
+                        <label class="sales-entry-action-label text-[11px] font-semibold uppercase tracking-wide text-transparent select-none">Action</label>
+                        <button type="button" @click="commitItem" class="sales-entry-submit mt-1 inline-flex w-full min-w-[3.25rem] items-center justify-center rounded bg-indigo-600 px-2 text-xl font-bold leading-none text-white hover:bg-indigo-700" aria-label="Add line">+</button>
+                    </div>
+                </div>
+
+                <div class="overflow-x-auto py-2.5">
+                    <table class="min-w-full border border-gray-300 text-sm">
+                        <thead class="bg-gray-100 text-gray-700">
+                            <tr>
+                                <th class="border border-gray-300 px-2 py-1 text-left">Type</th>
+                                <th class="border border-gray-300 px-2 py-1 text-left">Particular</th>
+                                <th class="border border-gray-300 px-2 py-1 text-right">Qty</th>
+                                <th class="border border-gray-300 px-2 py-1 text-right">Rate</th>
+                                <th class="border border-gray-300 px-2 py-1 text-right">Total</th>
+                                <th class="border border-gray-300 px-2 py-1 text-center">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <template x-if="items.length === 0">
+                                <tr>
+                                    <td colspan="6" class="border border-gray-300 px-2 py-3 text-center text-gray-500">No line items added yet.</td>
+                                </tr>
+                            </template>
+                            <template x-for="(item, index) in items" :key="`item-${index}`">
+                                <tr>
+                                    <td class="border border-gray-300 px-2 py-1" x-text="lineTypeLabel(item.line_type)"></td>
+                                    <td class="border border-gray-300 px-2 py-1" x-text="lineLabel(item)"></td>
+                                    <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="qty(item.qty)"></td>
+                                    <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="rate(item.rate)"></td>
+                                    <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="money(item.total)"></td>
+                                    <td class="border border-gray-300 px-2 py-1 text-center">
+                                        <button type="button" @click="removeItem(index)" class="rounded border border-red-200 px-2 py-1 text-xs font-semibold text-red-600 hover:bg-red-50">Remove</button>
+                                    </td>
+                                </tr>
+                            </template>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            @if ($canUsePayments)
+                <div class="rounded-xl border border-gray-300 bg-white shadow-sm">
+                <div class="border-b border-gray-300 px-3 py-2.5">
+                    <h2 class="font-semibold text-gray-900">Payment</h2>
+                </div>
+
+                <div class="grid grid-cols-12 gap-2 border-b border-gray-300 bg-gray-50 px-3 py-2.5">
+                    <div class="col-span-6 md:col-span-4">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Payment Via</label>
+                        <select x-model="draftPayment.account_id" x-ref="paymentAccount" @keydown.enter.prevent="focusAndSelect('paymentAmount')" class="mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200" @disabled(! $hasAccounts)>
+                            @if (! $defaultCashAccountId)
+                                <option value="">Select account</option>
+                            @endif
+                            @foreach ($accounts as $account)
+                                <option value="{{ $account->id }}">{{ $account->name }} ({{ ucfirst($account->type) }})</option>
+                            @endforeach
+                        </select>
+                    </div>
+                    <div class="col-span-6 md:col-span-3">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Payment Amount</label>
+                        <input x-model.number="draftPayment.amount" x-ref="paymentAmount" @focus="selectInputValue($event)" @wheel.prevent @keydown.enter.prevent="focus('paymentCheque')" enterkeyhint="next" type="number" step="0.01" min="0.01" class="mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-right text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200" placeholder="0.00">
+                    </div>
+                    <div class="col-span-8 md:col-span-3">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-gray-600">Cheque Number</label>
+                        <input x-model="draftPayment.cheque_number" x-ref="paymentCheque" @keydown.enter.prevent="commitPayment" enterkeyhint="done" type="text" maxlength="50" class="mt-1 w-full rounded border border-gray-300 px-2 py-1.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200" placeholder="Optional">
+                    </div>
+                    <div class="col-span-4 md:col-span-2">
+                        <label class="text-[11px] font-semibold uppercase tracking-wide text-transparent">Action</label>
+                        <button type="button" @click="commitPayment" class="mt-1 w-full rounded bg-indigo-600 px-2 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-indigo-300" @disabled(! $hasAccounts)>ADD</button>
+                    </div>
+                </div>
+
+                <div class="overflow-x-auto px-3 py-2.5">
+                    <table class="min-w-full border border-gray-300 text-sm">
+                        <thead class="bg-gray-100 text-gray-700">
+                            <tr>
+                                <th class="border border-gray-300 px-2 py-1 text-left">Account</th>
+                                <th class="border border-gray-300 px-2 py-1 text-right">Amount</th>
+                                <th class="border border-gray-300 px-2 py-1 text-left">Cheque Number</th>
+                                <th class="border border-gray-300 px-2 py-1 text-center">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <template x-if="payments.length === 0">
+                                <tr>
+                                    <td colspan="4" class="border border-gray-300 px-2 py-3 text-center text-gray-500">No payments added.</td>
+                                </tr>
+                            </template>
+                            <template x-for="(payment, index) in payments" :key="`payment-${index}`">
+                                <tr>
+                                    <td class="border border-gray-300 px-2 py-1" x-text="accountName(payment.account_id)"></td>
+                                    <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="money(payment.amount)"></td>
+                                    <td class="border border-gray-300 px-2 py-1" x-text="payment.cheque_number || '-'"></td>
+                                    <td class="border border-gray-300 px-2 py-1 text-center">
+                                        <button type="button" @click="removePayment(index)" class="rounded border border-red-200 px-2 py-1 text-xs font-semibold text-red-600 hover:bg-red-50">Remove</button>
+                                    </td>
+                                </tr>
+                            </template>
+                        </tbody>
+                        <tfoot class="bg-gray-50 font-semibold text-gray-800">
+                            <tr>
+                                <td class="border border-gray-300 px-2 py-1 text-right">Paid</td>
+                                <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="money(paymentTotal())"></td>
+                                <td class="border border-gray-300 px-2 py-1"></td>
+                                <td class="border border-gray-300 px-2 py-1"></td>
+                            </tr>
+                            <tr>
+                                <td class="border border-gray-300 px-2 py-1 text-right">Due</td>
+                                <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="money(dueTotal())"></td>
+                                <td class="border border-gray-300 px-2 py-1"></td>
+                                <td class="border border-gray-300 px-2 py-1"></td>
+                            </tr>
+                            <tr>
+                                <td class="border border-gray-300 px-2 py-1 text-right">Advance Received</td>
+                                <td class="border border-gray-300 px-2 py-1 text-right font-mono" x-text="money(advanceReceivedTotal())"></td>
+                                <td class="border border-gray-300 px-2 py-1"></td>
+                                <td class="border border-gray-300 px-2 py-1"></td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+                </div>
+            @endif
+
+            <template x-for="(item, index) in items" :key="`item-hidden-${index}`">
+                <div>
+                    <input type="hidden" :name="`items[${index}][line_type]`" :value="item.line_type">
+                    <input type="hidden" :name="`items[${index}][item_id]`" :value="item.item_id">
+                    <input type="hidden" :name="`items[${index}][description]`" :value="item.description">
+                    <input type="hidden" :name="`items[${index}][qty]`" :value="qty(item.qty)">
+                    <input type="hidden" :name="`items[${index}][rate]`" :value="rate(item.rate)">
+                </div>
+            </template>
+
+            <div class="hidden" aria-hidden="true">
+                <input type="hidden" name="draft_item[line_type]" :value="draftItem.line_type">
+                <input type="hidden" name="draft_item[item_id]" :value="draftItem.item_id">
+                <input type="hidden" name="draft_item[description]" :value="draftItem.description">
+                <input type="hidden" name="draft_item[qty]" :value="qty(draftItem.qty)">
+                <input type="hidden" name="draft_item[rate]" :value="rate(draftItem.rate)">
+            </div>
+
+            <template x-for="(orderId, index) in sourceRestaurantOrderIds" :key="`restaurant-order-${index}`">
+                <input type="hidden" :name="`restaurant_order_ids[${index}]`" :value="orderId">
+            </template>
+
+            @if ($selectedRestaurantTableId)
+                <input type="hidden" name="restaurant_table_id" value="{{ $selectedRestaurantTableId }}">
+            @endif
+
+            @if ($canUsePayments)
+                <template x-for="(payment, index) in payments" :key="`payment-hidden-${index}`">
+                    <div>
+                        <input type="hidden" :name="`payments[${index}][account_id]`" :value="payment.account_id">
+                        <input type="hidden" :name="`payments[${index}][amount]`" :value="money(payment.amount)">
+                        <input type="hidden" :name="`payments[${index}][cheque_number]`" :value="payment.cheque_number">
+                    </div>
+                </template>
+            @endif
+
+            <p x-show="message" x-cloak class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-700" x-text="message"></p>
+
+            <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+                <a href="{{ route('sales.index') }}" class="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">Cancel</a>
+                <button type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700">Save Sale</button>
+            </div>
+        </form>
+    </div>
+
+    @include('partials.quick-item-entry')
+
+    <script>
+        function transactionEntryForm(initialState) {
+            return {
+                partyId: String(initialState.partyId || ''),
+                items: [],
+                payments: [],
+                sourceRestaurantOrderIds: (initialState.sourceRestaurantOrderIds || []).map((orderId) => String(orderId || '')).filter(Boolean),
+                itemsCatalog: initialState.itemsCatalog || [],
+                itemsLookup: {},
+                defaultCashAccountId: String(initialState.defaultCashAccountId || ''),
+                lineTypeStorageKey: String(initialState.lineTypeStorageKey || 'sales-entry-line-type'),
+                message: '',
+                draftItem: {
+                    line_type: 'general',
+                    item_id: '',
+                    description: '',
+                    qty: 1,
+                    rate: 0,
+                    total: 0,
+                    last_edited: 'rate',
+                },
+                draftPayment: {
+                    account_id: String(initialState.defaultCashAccountId || ''),
+                    amount: '',
+                    cheque_number: '',
+                },
+                accountLookup: @js($accounts->mapWithKeys(fn ($account) => [$account->id => $account->name])->all()),
+                init() {
+                    this.itemsLookup = this.itemsCatalog.reduce((carry, item) => {
+                        const id = String(item.id || '');
+                        if (!id) {
+                            return carry;
+                        }
+
+                        carry[id] = {
+                            name: String(item.name || ''),
+                            qty: this.toNumber(item.qty),
+                            rate: this.toNumber(item.rate),
+                            cost_price: this.toNumber(item.cost_price),
+                        };
+
+                        return carry;
+                    }, {});
+
+                    this.items = (initialState.items || [])
+                        .map((item) => {
+                            const lineType = item.line_type === 'item' ? 'item' : 'general';
+                            const qty = this.toNumber(item.qty);
+                            const rate = this.toNumber(item.rate);
+
+                            return {
+                                line_type: lineType,
+                                item_id: lineType === 'item' ? String(item.item_id || '') : '',
+                                description: lineType === 'general' ? String(item.description || '') : '',
+                                qty,
+                                rate,
+                                total: this.roundMoney(qty * rate),
+                            };
+                        })
+                        .filter((item) => item.item_id || item.description || item.qty > 0 || item.rate > 0);
+
+                    this.payments = (initialState.payments || []).map((payment) => ({
+                        account_id: String(payment.account_id || ''),
+                        amount: this.toNumber(payment.amount),
+                        cheque_number: String(payment.cheque_number || ''),
+                    }));
+
+                    this.restoreDraftLineType();
+                    this.applyDraftLineType(false);
+
+                    this.$nextTick(() => {
+                        this.bindPartySelect();
+                        this.syncItemSelect2();
+                        window.addEventListener('quick-item-created', (event) => {
+                            this.handleQuickItemCreated(event.detail || {});
+                        });
+                        this.focusInitialField();
+                    });
+                },
+                toNumber(value) {
+                    const number = Number(value);
+
+                    return Number.isFinite(number) ? number : 0;
+                },
+                roundMoney(value) {
+                    return Math.round(this.toNumber(value) * 100) / 100;
+                },
+                money(value) {
+                    return this.toNumber(value).toFixed(2);
+                },
+                rate(value) {
+                    return this.toNumber(value).toFixed(4);
+                },
+                qty(value) {
+                    return this.toNumber(value).toFixed(4);
+                },
+                focus(refName) {
+                    this.$nextTick(() => {
+                        this.$refs[refName]?.focus();
+                    });
+                },
+                focusAndSelect(refName) {
+                    this.$nextTick(() => {
+                        const element = this.$refs[refName];
+                        if (!element) {
+                            return;
+                        }
+
+                        element.focus();
+                        if (typeof element.select === 'function') {
+                            element.select();
+                        }
+                    });
+                },
+                focusItemSelect() {
+                    this.$nextTick(() => {
+                        if (window.jQuery && window.jQuery.fn && window.jQuery.fn.select2 && this.$refs.itemSelect) {
+                            const $item = window.jQuery(this.$refs.itemSelect);
+                            window.setTimeout(() => {
+                                $item.select2('open');
+                            }, 0);
+
+                            return;
+                        }
+
+                        this.$refs.itemSelect?.focus();
+                    });
+                },
+                selectInputValue(event) {
+                    if (event.target && typeof event.target.select === 'function') {
+                        event.target.select();
+                    }
+                },
+                bindPartySelect() {
+                    if (!window.jQuery || !window.jQuery.fn || !window.jQuery.fn.select2 || !this.$refs.party) {
+                        return;
+                    }
+
+                    const $party = window.jQuery(this.$refs.party);
+                    $party.off('change.salesEntry');
+                    $party.val(this.partyId).trigger('change.select2');
+                    $party.on('change.salesEntry', (event) => {
+                        this.partyId = String(event.target.value || '');
+                    });
+                },
+                syncItemSelect2() {
+                    if (!window.jQuery || !window.jQuery.fn || !window.jQuery.fn.select2 || !this.$refs.itemSelect) {
+                        return;
+                    }
+
+                    const $item = window.jQuery(this.$refs.itemSelect);
+
+                    if ($item.data('select2')) {
+                        $item.off('change.salesEntry');
+                        $item.select2('destroy');
+                    }
+
+                    $item.select2({ width: '100%' });
+                    $item.val(this.draftItem.item_id || '').trigger('change.select2');
+                    $item.on('change.salesEntry', (event) => {
+                        this.draftItem.item_id = String(event.target.value || '');
+                        this.onDraftItemSelected();
+                    });
+                },
+                restoreDraftLineType() {
+                    try {
+                        const savedLineType = window.localStorage.getItem(this.lineTypeStorageKey);
+                        if (['item', 'general'].includes(savedLineType)) {
+                            this.draftItem.line_type = savedLineType;
+                        }
+                    } catch (error) {
+                        // Ignore localStorage access failures.
+                    }
+                },
+                persistDraftLineType() {
+                    try {
+                        window.localStorage.setItem(this.lineTypeStorageKey, this.draftItem.line_type);
+                    } catch (error) {
+                        // Ignore localStorage access failures.
+                    }
+                },
+                focusInitialField() {
+                    if (this.draftItem.line_type === 'item') {
+                        this.focusItemSelect();
+
+                        return;
+                    }
+
+                    this.focus('itemDescription');
+                },
+                updateDraftItemFromRate() {
+                    this.draftItem.last_edited = 'rate';
+                    this.draftItem.total = this.roundMoney(this.toNumber(this.draftItem.qty) * this.toNumber(this.draftItem.rate));
+                },
+                updateDraftItemFromTotal() {
+                    this.draftItem.last_edited = 'total';
+                    this.draftItem.total = this.roundMoney(this.toNumber(this.draftItem.total));
+
+                    if (this.toNumber(this.draftItem.qty) <= 0) {
+                        this.draftItem.rate = 0;
+
+                        return;
+                    }
+
+                    this.draftItem.rate = Math.round(this.toNumber(this.draftItem.total) / this.toNumber(this.draftItem.qty) * 10000) / 10000;
+                },
+                onDraftQtyChanged() {
+                    if (this.draftItem.last_edited === 'total') {
+                        this.updateDraftItemFromTotal();
+
+                        return;
+                    }
+
+                    this.updateDraftItemFromRate();
+                },
+                applyDraftLineType(shouldFocus = true) {
+                    const lineType = this.draftItem.line_type === 'item' ? 'item' : 'general';
+                    this.draftItem.line_type = lineType;
+                    this.persistDraftLineType();
+
+                    if (lineType === 'item') {
+                        this.draftItem.description = '';
+                        this.updateDraftItemFromRate();
+                        this.$nextTick(() => {
+                            this.syncItemSelect2();
+                            if (shouldFocus) {
+                                this.focusItemSelect();
+                            }
+                        });
+
+                        return;
+                    }
+
+                    this.draftItem.item_id = '';
+                    this.updateDraftItemFromRate();
+                    if (shouldFocus) {
+                        this.focus('itemDescription');
+                    }
+                },
+                onDraftLineTypeChanged() {
+                    this.applyDraftLineType();
+                },
+                onDraftItemSelected() {
+                    if (this.draftItem.line_type !== 'item') {
+                        return;
+                    }
+
+                    const selectedItem = this.itemsLookup[String(this.draftItem.item_id)] || null;
+                    if (!selectedItem) {
+                        this.draftItem.rate = 0;
+                        this.updateDraftItemFromRate();
+
+                        return;
+                    }
+
+                    this.draftItem.rate = this.toNumber(selectedItem.rate);
+                    this.updateDraftItemFromRate();
+                    this.focusAndSelect('itemQty');
+                },
+                lineTypeLabel(lineType) {
+                    return lineType === 'item' ? 'Item' : 'General';
+                },
+                itemName(itemId) {
+                    return this.itemsLookup[String(itemId)]?.name || 'Unknown Item';
+                },
+                lineLabel(item) {
+                    if (item.line_type === 'item') {
+                        return this.itemName(item.item_id);
+                    }
+
+                    return String(item.description || 'General Line');
+                },
+                hasDraftItemData() {
+                    return String(this.draftItem.item_id || '') !== ''
+                        || String(this.draftItem.description || '').trim() !== ''
+                        || this.toNumber(this.draftItem.qty) !== 1
+                        || this.toNumber(this.draftItem.rate) > 0;
+                },
+                draftItemIsSubmittable() {
+                    const lineType = this.draftItem.line_type === 'item' ? 'item' : 'general';
+                    const qty = this.toNumber(this.draftItem.qty);
+                    const rate = this.toNumber(this.draftItem.rate);
+
+                    if (qty <= 0 || rate <= 0) {
+                        return false;
+                    }
+
+                    if (lineType === 'item') {
+                        return String(this.draftItem.item_id || '') !== '';
+                    }
+
+                    return String(this.draftItem.description || '').trim() !== '';
+                },
+                upsertItemOption(item) {
+                    if (!this.$refs.itemSelect) {
+                        return;
+                    }
+
+                    const itemId = String(item.id || '');
+                    const label = String(item.name || '');
+                    const select = this.$refs.itemSelect;
+                    let option = Array.from(select.options).find((existingOption) => existingOption.value === itemId);
+
+                    if (!option) {
+                        option = new Option(label, itemId, false, false);
+                        select.add(option);
+
+                        return;
+                    }
+
+                    option.text = label;
+                },
+                handleQuickItemCreated(item) {
+                    const normalizedItem = {
+                        id: String(item.id || ''),
+                        name: String(item.name || ''),
+                        qty: this.toNumber(item.qty),
+                        rate: this.toNumber(item.rate),
+                        cost_price: this.toNumber(item.cost_price),
+                    };
+
+                    if (!normalizedItem.id) {
+                        return;
+                    }
+
+                    this.itemsLookup[normalizedItem.id] = normalizedItem;
+                    this.itemsCatalog = [
+                        ...this.itemsCatalog.filter((catalogItem) => String(catalogItem.id) !== normalizedItem.id),
+                        normalizedItem,
+                    ].sort((left, right) => String(left.name).localeCompare(String(right.name)));
+
+                    this.upsertItemOption(normalizedItem);
+                    this.draftItem.line_type = 'item';
+                    this.draftItem.item_id = normalizedItem.id;
+                    this.draftItem.description = '';
+                    this.persistDraftLineType();
+
+                    this.$nextTick(() => {
+                        this.syncItemSelect2();
+
+                        if (window.jQuery && window.jQuery.fn && window.jQuery.fn.select2 && this.$refs.itemSelect) {
+                            window.jQuery(this.$refs.itemSelect).val(normalizedItem.id).trigger('change');
+
+                            return;
+                        }
+
+                        this.onDraftItemSelected();
+                    });
+                },
+                resetDraftItem(lineType = this.draftItem.line_type) {
+                    this.draftItem = {
+                        line_type: lineType === 'item' ? 'item' : 'general',
+                        item_id: '',
+                        description: '',
+                        qty: 1,
+                        rate: 0,
+                        total: 0,
+                        last_edited: 'rate',
+                    };
+
+                    this.applyDraftLineType(false);
+
+                    if (this.draftItem.line_type === 'item') {
+                        this.focusItemSelect();
+
+                        return;
+                    }
+
+                    this.focus('itemDescription');
+                },
+                commitItem() {
+                    this.message = '';
+
+                    if (!this.partyId) {
+                        this.message = 'Select party before adding line items.';
+                        this.focus('party');
+
+                        return;
+                    }
+
+                    const lineType = this.draftItem.line_type === 'item' ? 'item' : 'general';
+                    const itemId = String(this.draftItem.item_id || '');
+                    const description = String(this.draftItem.description || '').trim();
+                    const qty = this.toNumber(this.draftItem.qty);
+                    const rate = this.toNumber(this.draftItem.rate);
+
+                    if (qty <= 0 || rate < 0) {
+                        this.message = 'Quantity must be greater than zero and rate cannot be negative.';
+
+                        return;
+                    }
+
+                    if (lineType === 'item' && !itemId) {
+                        this.message = 'Select an item for item-type lines.';
+                        this.focusItemSelect();
+
+                        return;
+                    }
+
+                    if (lineType === 'general' && !description) {
+                        this.message = 'Description is required for general lines.';
+                        this.focus('itemDescription');
+
+                        return;
+                    }
+
+                    this.items.push({
+                        line_type: lineType,
+                        item_id: lineType === 'item' ? itemId : '',
+                        description: lineType === 'general' ? description : '',
+                        qty,
+                        rate,
+                        total: this.roundMoney(qty * rate),
+                    });
+
+                    this.resetDraftItem(lineType);
+                },
+                commitItemFromTotal() {
+                    const shouldReturnToItemSelect = this.draftItem.line_type === 'item';
+
+                    this.commitItem();
+
+                    if (!shouldReturnToItemSelect || this.message) {
+                        return;
+                    }
+
+                    this.$nextTick(() => {
+                        window.setTimeout(() => {
+                            this.focusItemSelect();
+                        }, 0);
+                    });
+                },
+                removeItem(index) {
+                    this.items.splice(index, 1);
+                },
+                commitPayment() {
+                    this.message = '';
+
+                    if (!this.partyId) {
+                        this.message = 'Select party before adding payment.';
+                        this.focus('party');
+
+                        return;
+                    }
+
+                    const accountId = String(this.draftPayment.account_id || '');
+                    const amount = this.toNumber(this.draftPayment.amount);
+                    const chequeNumber = String(this.draftPayment.cheque_number || '').trim();
+
+                    if (!accountId || amount <= 0) {
+                        this.message = 'Select payment account and amount.';
+
+                        return;
+                    }
+
+                    this.payments.push({
+                        account_id: accountId,
+                        amount,
+                        cheque_number: chequeNumber,
+                    });
+
+                    this.draftPayment = {
+                        account_id: this.defaultCashAccountId,
+                        amount: '',
+                        cheque_number: '',
+                    };
+
+                    this.focus('paymentAccount');
+                },
+                removePayment(index) {
+                    this.payments.splice(index, 1);
+                },
+                grandTotal() {
+                    return this.items.reduce((sum, item) => sum + this.toNumber(item.total), 0);
+                },
+                paymentTotal() {
+                    return this.payments.reduce((sum, payment) => sum + this.toNumber(payment.amount), 0);
+                },
+                dueTotal() {
+                    return Math.max(0, this.grandTotal() - this.paymentTotal());
+                },
+                advanceReceivedTotal() {
+                    return Math.max(0, this.paymentTotal() - this.grandTotal());
+                },
+                accountName(accountId) {
+                    return this.accountLookup[accountId] || 'Unknown account';
+                },
+                validateBeforeSubmit(event) {
+                    this.message = '';
+
+                    if (!this.partyId) {
+                        event.preventDefault();
+                        this.message = 'Party is required.';
+                        this.focus('party');
+
+                        return;
+                    }
+
+                    if (this.items.length === 0 && !this.draftItemIsSubmittable()) {
+                        event.preventDefault();
+                        this.message = this.hasDraftItemData()
+                            ? 'Complete the current line or add it with + before saving.'
+                            : 'Add at least one line item before saving.';
+                        this.focus('itemType');
+                    }
+                },
+            };
+        }
+    </script>
+@endsection

@@ -1,0 +1,42 @@
+name: Manual Procurement Scrape Fallback
+
+on:
+  workflow_dispatch:
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: Prepare environment file
+        run: cp .env.example .env
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Prepare app environment
+        run: php artisan key:generate --ansi
+
+      - name: Scrape procurement notices to JSON
+        run: php artisan procurement:scrape --json > procurement-updates.json
+
+      - name: Post updates to live app
+        env:
+          PROCUREMENT_INGEST_TOKEN: ${{ secrets.PROCUREMENT_INGEST_TOKEN }}
+          PROCUREMENT_INGEST_URL: ${{ secrets.PROCUREMENT_INGEST_URL }}
+        run: |
+          test -n "$PROCUREMENT_INGEST_TOKEN"
+          test -n "$PROCUREMENT_INGEST_URL"
+          curl --fail --show-error --silent \
+            -X POST "$PROCUREMENT_INGEST_URL" \
+            -H "Authorization: Bearer $PROCUREMENT_INGEST_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data @procurement-updates.json
